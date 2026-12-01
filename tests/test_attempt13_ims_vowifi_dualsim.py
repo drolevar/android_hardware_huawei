@@ -29,6 +29,7 @@ package com.huawei.ims;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.wifi.WifiDetectConfInfo;
 import android.os.Bundle;
 import android.os.SystemProperties;
 import android.telephony.CarrierConfigManager;
@@ -39,6 +40,7 @@ import com.android.ims.HwImsManager;
 import com.android.internal.telephony.HwModemCapability;
 import com.huawei.android.net.wifi.WifiManagerEx;
 import com.huawei.ims.shim.MapconShim;
+import com.huawei.ims.shim.VoWifiSignalDetectInterruptCallback;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -331,6 +333,68 @@ public final class Attempt13ShimTestHarness {
             assertEquals(1L, errTx, "WifiManagerEx must clamp stats exceptions to 1L");
         } finally {
             supField.set(null, origSup);
+        }
+
+        WifiManagerEx.resetVoWifiDetectStateForTest();
+        try {
+            assertTrue(
+                    WifiManagerEx.isSupportVoWifiDetect(),
+                    "isSupportVoWifiDetect must return true to use passive interrupt policy");
+            assertTrue(
+                    WifiManagerEx.setVoWifiDetectPeriod(1000),
+                    "setVoWifiDetectPeriod must return true");
+
+            final List<Integer> fired = new ArrayList<>();
+            VoWifiSignalDetectInterruptCallback cb = fired::add;
+            assertTrue(
+                    WifiManagerEx.registerVoWifiSignalDetectInterrupt(null, cb),
+                    "Non-null interrupt callback registration must return true");
+            assertTrue(
+                    !WifiManagerEx.setVoWifiDetectMode(null, null),
+                    "Null WifiDetectConfInfo must return false");
+
+            // Mode 1 (LOW): require 3 consecutive samples <= -82 dBm; -70 breaks streak.
+            assertTrue(
+                    WifiManagerEx.setVoWifiDetectMode(null, new WifiDetectConfInfo(1, -82, 3)),
+                    "setVoWifiDetectMode(LOW) must return true");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-75), "Above threshold must not trigger");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-82), "1/3 low hit");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-83), "2/3 low hit");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-70), "Sample > -82 must reset streak");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-82), "1/3 after streak reset");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-127), "Invalid -127 RSSI must be ignored");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(0), "Invalid 0 RSSI must be ignored");
+            assertTrue(
+                    !WifiManagerEx.onWifiRssiSample(Integer.MIN_VALUE),
+                    "Invalid MIN_VALUE RSSI must be ignored");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-84), "2/3 after invalid ignored");
+            assertTrue(WifiManagerEx.onWifiRssiSample(-85), "3/3 low hit must fire mode=1");
+            assertEquals(Arrays.asList(1), fired, "Interrupt must fire once with mode 1");
+            assertTrue(
+                    !WifiManagerEx.onWifiRssiSample(-88),
+                    "Mode must disarm after firing until re-armed");
+
+            // Re-arm Mode 2 (HIGH): require 3 consecutive samples >= -76 dBm.
+            assertTrue(
+                    WifiManagerEx.setVoWifiDetectMode(null, new WifiDetectConfInfo(2, -76, 3)),
+                    "setVoWifiDetectMode(HIGH) must return true");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-80), "Below recovery threshold must not hit");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-76), "1/3 high hit");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-75), "2/3 high hit");
+            assertTrue(WifiManagerEx.onWifiRssiSample(-74), "3/3 high hit must fire mode=2");
+            assertEquals(Arrays.asList(1, 2), fired, "Interrupt must fire once with mode 2");
+
+            // Disarm via mode 0 and mode 3.
+            assertTrue(WifiManagerEx.setVoWifiDetectMode(null, new WifiDetectConfInfo(1, -82, 1)), "");
+            assertTrue(WifiManagerEx.setVoWifiDetectMode(null, new WifiDetectConfInfo(0, 0, 0)), "");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-95), "Mode 0 must disarm detection");
+            assertTrue(WifiManagerEx.setVoWifiDetectMode(null, new WifiDetectConfInfo(3, 0, 0)), "");
+            assertTrue(!WifiManagerEx.onWifiRssiSample(-95), "Mode 3 must disarm detection");
+            assertTrue(
+                    !WifiManagerEx.registerVoWifiSignalDetectInterrupt(null, null),
+                    "Null callback unregisters cleanly");
+        } finally {
+            WifiManagerEx.resetVoWifiDetectStateForTest();
         }
     }
 

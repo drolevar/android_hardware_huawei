@@ -33,11 +33,12 @@ extern "C" void uniPerfEvent(int eventId, char* pkgName, int payloadNum,
                              [[maybe_unused]] int* payload) {
     if (!getAidlPowerHal()) {
         LOG(ERROR) << "Can't get AIDL Power HAL!";
+        return;
     } else {
         LOG(VERBOSE) << "Connected to power AIDL HAL";
     }
 
-    LOG(DEBUG) << "eventId: " << eventId << ", pkgName: " << pkgName
+    LOG(DEBUG) << "eventId: " << eventId << ", pkgName: " << (pkgName ? pkgName : "<null>")
                << ", payloadNum: " << payloadNum;
 
     switch (eventId) {

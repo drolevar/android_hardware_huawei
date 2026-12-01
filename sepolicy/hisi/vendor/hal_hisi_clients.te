@@ -150,12 +150,14 @@ allow hal_ir_default sysfs:file rw_file_perms;
 hal_client_domain(hal_ir_default, hal_audio)
 allow hal_ir_default vendor_hifi_dsp_device:chr_file rw_file_perms;
 allow hal_ir_default { vendor_dmd_device vendor_hwlog_device }:chr_file { getattr open write };
+allow hal_ir_default vendor_dmd_device:chr_file read;
 
 allow hal_vibrator_default vendor_haptic_device:chr_file rw_file_perms;
 r_dir_file(hal_vibrator_default, sysfs_type)
 allow hal_vibrator_default { sysfs sysfs_vibrator sysfs_leds }:file rw_file_perms;
 
 # Power, Perf & Memtrack HALs
+hal_client_domain(hal_power_default, hal_thermal)
 set_prop(hal_power_default, vendor_power_prop)
 allow hal_memtrack_default proc_gpu_memory:file r_file_perms;
 allow { hal_power_default vendor_hal_hisi_perf_default } vendor_perf_ctrl_device:chr_file rw_file_perms;
@@ -264,6 +266,7 @@ allow hal_fingerprint_default { vendor_dmd_device vendor_hwlog_device }:chr_file
 allow hal_fingerprint_default input_device:dir r_dir_perms;
 allow hal_fingerprint_default input_device:chr_file rw_file_perms;
 r_dir_file(hal_fingerprint_default, {
+    sysfs_batteryinfo
     sysfs_fingerprint
     sysfs_leds
     sysfs_power
@@ -293,3 +296,13 @@ dontaudit hal_fingerprint_default default_prop:file r_file_perms;
 
 # Suppress installd filesystem quotaget probes on read-only vendor/HiSEE mounts
 dontaudit installd { hisee_data_file modem_vendor_file }:filesystem quotaget;
+
+# Suppress benign startup probes on Huawei raw/vendor partitions, USB sysfs chmods, and default_prop
+dontaudit vold { vendor_teecd_blkdev vendor_splash2_block_device }:blk_file getattr;
+dontaudit vold { teecd_data_file splashtwo_file }:dir r_dir_perms;
+dontaudit hal_usb_default self:global_capability_class_set dac_override;
+dontaudit {
+    vendor_init
+    vendor_hisi_connectivity
+    vendor_hisi_oeminfo_nvm_server
+} default_prop:file r_file_perms;

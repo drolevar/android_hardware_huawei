@@ -838,6 +838,7 @@ class Phase6BSepolicyTests(unittest.TestCase):
             "hal_client_domain(hal_fingerprint_default, hal_power)",
             "hal_client_domain(hal_fingerprint_default, vendor_hal_hisi_libteec)",
             "hal_client_domain(hal_fingerprint_default, vendor_hal_hisi_perf)",
+            "sysfs_batteryinfo",
             "sysfs_fingerprint",
             "vendor_logcat_data_file",
             "vendor_fingerprint_data_file",
@@ -847,6 +848,30 @@ class Phase6BSepolicyTests(unittest.TestCase):
         ):
             self.assertIn(needle, clients_te)
         self.assertNotIn("data_between_core_and_vendor_violators", clients_te)
+
+    def test_attempt30_fingerprint_ir_power_and_dontaudits(self):
+        clients_te = re.sub(r"#.*", "", (VENDOR / "hal_hisi_clients.te").read_text())
+        for needle in (
+            "allow hal_ir_default vendor_dmd_device:chr_file read;",
+            "hal_client_domain(hal_power_default, hal_thermal)",
+            "dontaudit vold { vendor_teecd_blkdev vendor_splash2_block_device }:blk_file getattr;",
+            "dontaudit vold { teecd_data_file splashtwo_file }:dir r_dir_perms;",
+            "dontaudit hal_usb_default self:global_capability_class_set dac_override;",
+        ):
+            self.assertIn(needle, clients_te)
+        self.assertRegex(
+            clients_te,
+            r"r_dir_file\s*\(\s*hal_fingerprint_default\s*,\s*\{[^}]*\bsysfs_batteryinfo\b",
+        )
+        self.assertRegex(
+            clients_te,
+            r"dontaudit\s*\{\s*[^}]*\bvendor_init\b[^}]*\bvendor_hisi_connectivity\b[^}]*\bvendor_hisi_oeminfo_nvm_server\b[^}]*\}\s*default_prop:file\s+r_file_perms;",
+        )
+        for forbidden in (
+            r"^\s*allow\s+vold\b.*(?:vendor_teecd_blkdev|vendor_splash2_block_device|teecd_data_file|splashtwo_file)",
+            r"^\s*allow\s+hal_usb_default\b.*dac_override",
+        ):
+            self.assertIsNone(re.search(forbidden, clients_te, re.M))
 
 
 if __name__ == "__main__":
