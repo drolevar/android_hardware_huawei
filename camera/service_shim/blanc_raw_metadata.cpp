@@ -303,7 +303,7 @@ bool ComputeSensorNoiseProfile(int camera_id,
     b = 3.4847e-4;
     for (int i = 0; i < 4; ++i) {
       c_bggr[i] = 1.66e-11;
-      d_bggr[i] = 1.50e-6;
+      d_bggr[i] = 3.10e-7;
     }
   }
 
@@ -547,7 +547,10 @@ bool SanitizeCharacteristicsBytes(int camera_id,
           static_cast<int32_t>(ANDROID_STATISTICS_LENS_SHADING_CORRECTION_MAP),
           static_cast<int32_t>(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE),
       };
-      std::vector<int32_t> rk_copy(rk_ptr, rk_ptr + rk_cnt);
+      std::vector<int32_t> rk_copy;
+      if (rk_ptr != nullptr && rk_cnt > 0) {
+        rk_copy.assign(rk_ptr, rk_ptr + rk_cnt);
+      }
       ok = AppendMissingIntList(dst, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, TYPE_INT32,
                                 rk_copy.data(), rk_copy.size(), required_result_keys);
     }
@@ -580,7 +583,10 @@ bool SanitizeCharacteristicsBytes(int camera_id,
         cap_ptr = cap_entry.data.u8;
         cap_cnt = cap_entry.count;
       }
-      std::vector<uint8_t> cap_copy(cap_ptr, cap_ptr + cap_cnt);
+      std::vector<uint8_t> cap_copy;
+      if (cap_ptr != nullptr && cap_cnt > 0) {
+        cap_copy.assign(cap_ptr, cap_ptr + cap_cnt);
+      }
       const uint8_t raw_cap = ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW;
       if (!ContainsValue(cap_copy.data(), cap_copy.size(), raw_cap)) {
         cap_copy.push_back(raw_cap);
@@ -601,7 +607,10 @@ bool SanitizeCharacteristicsBytes(int camera_id,
         constexpr int32_t kOut = ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT;
         if (!HasTuple4(sc_ptr, sc_cnt, kPixelFormatRaw16, kFrontRawWidth, kFrontRawHeight, kOut,
                        /*check_d=*/true)) {
-          std::vector<int32_t> sc_copy(sc_ptr, sc_ptr + sc_cnt);
+          std::vector<int32_t> sc_copy;
+          if (sc_ptr != nullptr && sc_cnt > 0) {
+            sc_copy.assign(sc_ptr, sc_ptr + sc_cnt);
+          }
           sc_copy.push_back(kPixelFormatRaw16);
           sc_copy.push_back(kFrontRawWidth);
           sc_copy.push_back(kFrontRawHeight);
@@ -623,7 +632,10 @@ bool SanitizeCharacteristicsBytes(int camera_id,
         }
         if (!HasTuple4<int64_t>(md_ptr, md_cnt, kPixelFormatRaw16, kFrontRawWidth,
                                 kFrontRawHeight, 0LL, /*check_d=*/false)) {
-          std::vector<int64_t> md_copy(md_ptr, md_ptr + md_cnt);
+          std::vector<int64_t> md_copy;
+          if (md_ptr != nullptr && md_cnt > 0) {
+            md_copy.assign(md_ptr, md_ptr + md_cnt);
+          }
           md_copy.push_back(kPixelFormatRaw16);
           md_copy.push_back(kFrontRawWidth);
           md_copy.push_back(kFrontRawHeight);
@@ -645,7 +657,10 @@ bool SanitizeCharacteristicsBytes(int camera_id,
         }
         if (!HasTuple4<int64_t>(sd_ptr, sd_cnt, kPixelFormatRaw16, kFrontRawWidth,
                                 kFrontRawHeight, 0LL, /*check_d=*/false)) {
-          std::vector<int64_t> sd_copy(sd_ptr, sd_ptr + sd_cnt);
+          std::vector<int64_t> sd_copy;
+          if (sd_ptr != nullptr && sd_cnt > 0) {
+            sd_copy.assign(sd_ptr, sd_ptr + sd_cnt);
+          }
           sd_copy.push_back(kPixelFormatRaw16);
           sd_copy.push_back(kFrontRawWidth);
           sd_copy.push_back(kFrontRawHeight);

@@ -79,10 +79,13 @@ void test_noise_profile_bggr_order_and_monotonicity() {
   // Digital gain scaling at ISO 3200 = 2.0 * maxAnalog (1600): S doubles cleanly.
   assert(std::fabs(p3200[0] - 2.0 * p1600[0]) < 1e-9);
 
-  // Front Camera 1 IMX319: analog clamped at 1166, digital scaling at 1600.
+  // Front Camera 1 IMX319: 10-bit raw noise floor (d=3.10e-7), analog clamped at 1166.
+  double f50[8] = {};
   double f115[8] = {};
   double f1166[8] = {};
   double f1600[8] = {};
+  assert(ComputeSensorNoiseProfile(1, 50, f50));
+  assert(std::fabs(f50[1] - (1.66e-11 * 2500.0 + 3.10e-7)) < 1e-12);
   assert(ComputeSensorNoiseProfile(1, 115, f115));
   assert(ComputeSensorNoiseProfile(1, 1166, f1166));
   assert(ComputeSensorNoiseProfile(1, 1600, f1600));
