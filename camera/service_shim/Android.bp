@@ -9,6 +9,7 @@ cc_library_shared {
     relative_install_path: "hw",
     compile_multilib: "64",
     srcs: [
+        "blanc_raw_metadata.cpp",
         "blanc_scene_policy.cpp",
         "hicam_hal_service_shim.cpp",
     ],
