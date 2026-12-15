@@ -19,11 +19,16 @@ using blanc::camera::ComputeLscCornerGain;
 using blanc::camera::ComputeSensorNoiseProfile;
 using blanc::camera::ComputeWbGainsAndCcm;
 using blanc::camera::FrameColorControlRing;
+using blanc::camera::FrameManualSensorState;
+using blanc::camera::InspectResultExposureAndAe;
+using blanc::camera::kMaxVerifiedManualExposureNs;
 using blanc::camera::kShadingMapCols;
 using blanc::camera::kShadingMapFloatCount;
 using blanc::camera::kShadingMapRows;
+using blanc::camera::kVerifiedMaxFrameDurationNs;
 using blanc::camera::SanitizeCaptureResultBytes;
 using blanc::camera::SanitizeCharacteristicsBytes;
+using blanc::camera::SanitizeDefaultTemplateBytes;
 
 std::vector<uint8_t> PackMetadata(const camera_metadata_t* meta) {
   const size_t sz = get_camera_metadata_compact_size(meta);
@@ -335,6 +340,286 @@ void test_front_raw16_property_gate() {
                                      &man_out));
 }
 
+void test_manual_sensor_characteristics_request_and_result_alignment() {
+  camera_metadata_ro_entry_t e{};
+
+  // 1. Static characteristics on Cam 0 & Cam 1 (manual_sensor disabled vs enabled, orthogonal to front_raw).
+  for (int cam_id : {0, 1}) {
+    camera_metadata_t* ch = allocate_camera_metadata(20, 1024);
+    const uint8_t hw_level = ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED;
+    const int32_t sync_lat = 5;
+    const int32_t orient = (cam_id == 1) ? 270 : 90;
+    const uint8_t caps[2] = {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE,
+                             ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING};
+    const int32_t rk[1] = {static_cast<int32_t>(ANDROID_CONTROL_AE_MODE)};
+    const int32_t ck[1] = {static_cast<int32_t>(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE)};
+    const int64_t exp_range[2] = {(cam_id == 0) ? 10000LL : 100000LL, 1000000000LL};
+    const int64_t max_dur = (cam_id == 0) ? 9000000000LL : 200000000LL;
+    assert(add_camera_metadata_entry(ch, ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &hw_level, 1) == 0);
+    assert(add_camera_metadata_entry(ch, ANDROID_SYNC_MAX_LATENCY, &sync_lat, 1) == 0);
+    assert(add_camera_metadata_entry(ch, ANDROID_SENSOR_ORIENTATION, &orient, 1) == 0);
+    assert(add_camera_metadata_entry(ch, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, caps, 2) == 0);
+    assert(add_camera_metadata_entry(ch, ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, rk, 1) == 0);
+    assert(add_camera_metadata_entry(ch, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, rk, 1) == 0);
+    assert(add_camera_metadata_entry(ch, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, ck, 1) ==
+           0);
+    assert(add_camera_metadata_entry(ch, ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, exp_range, 2) ==
+           0);
+    assert(add_camera_metadata_entry(ch, ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &max_dur, 1) ==
+           0);
+    auto ch_in = PackMetadata(ch);
+    free_camera_metadata(ch);
+
+    std::vector<uint8_t> off_out;
+    assert(SanitizeCharacteristicsBytes(cam_id, /*front_raw_enabled=*/false, ch_in.data(),
+                                        ch_in.size(), &off_out, /*manual_sensor_enabled=*/false));
+    const camera_metadata_t* off_meta = ViewMetadata(off_out);
+    assert(find_camera_metadata_ro_entry(off_meta, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, &e) == 0);
+    assert(!ContainsU8(e.data.u8, e.count, ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR));
+
+    std::vector<uint8_t> on_out;
+    assert(SanitizeCharacteristicsBytes(cam_id, /*front_raw_enabled=*/false, ch_in.data(),
+                                        ch_in.size(), &on_out, /*manual_sensor_enabled=*/true));
+    const camera_metadata_t* on_meta = ViewMetadata(on_out);
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &e) == 0 &&
+           e.data.u8[0] == ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED);
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_SYNC_MAX_LATENCY, &e) == 0 &&
+           e.data.i32[0] == 5);
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_SENSOR_ORIENTATION, &e) == 0 &&
+           e.data.i32[0] == orient);
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, &e) == 0);
+    assert(ContainsU8(e.data.u8, e.count, ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR));
+    if (cam_id == 1) {
+      assert(!ContainsU8(e.data.u8, e.count, ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW));
+    }
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, &e) == 0);
+    assert(ContainsI32(e.data.i32, e.count, static_cast<int32_t>(ANDROID_SENSOR_EXPOSURE_TIME)));
+    assert(ContainsI32(e.data.i32, e.count, static_cast<int32_t>(ANDROID_SENSOR_SENSITIVITY)));
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, &e) == 0);
+    assert(ContainsI32(e.data.i32, e.count, static_cast<int32_t>(ANDROID_SENSOR_EXPOSURE_TIME)));
+    assert(ContainsI32(e.data.i32, e.count, static_cast<int32_t>(ANDROID_SENSOR_SENSITIVITY)));
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, &e) ==
+           0);
+    assert(e.data.i64[0] == exp_range[0] && e.data.i64[1] == kMaxVerifiedManualExposureNs);
+    assert(find_camera_metadata_ro_entry(on_meta, ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &e) ==
+           0);
+    assert(e.data.i64[0] == kVerifiedMaxFrameDurationNs);
+  }
+
+  // 2. constructDefaultRequestSettings stripping for PREVIEW / STILL_CAPTURE vs MANUAL preservation.
+  {
+    camera_metadata_t* tmpl = allocate_camera_metadata(8, 256);
+    const uint8_t ae_on = ANDROID_CONTROL_AE_MODE_ON;
+    const int64_t def_exp = 10000000LL;
+    const int32_t def_iso = 50;
+    const int64_t def_dur = 33333333LL;
+    assert(add_camera_metadata_entry(tmpl, ANDROID_CONTROL_AE_MODE, &ae_on, 1) == 0);
+    assert(add_camera_metadata_entry(tmpl, ANDROID_SENSOR_EXPOSURE_TIME, &def_exp, 1) == 0);
+    assert(add_camera_metadata_entry(tmpl, ANDROID_SENSOR_SENSITIVITY, &def_iso, 1) == 0);
+    assert(add_camera_metadata_entry(tmpl, ANDROID_SENSOR_FRAME_DURATION, &def_dur, 1) == 0);
+    auto tmpl_in = PackMetadata(tmpl);
+    free_camera_metadata(tmpl);
+
+    for (int32_t tp : {1, 2}) {
+      std::vector<uint8_t> tmpl_out;
+      assert(SanitizeDefaultTemplateBytes(0, tp, tmpl_in.data(), tmpl_in.size(), &tmpl_out));
+      const camera_metadata_t* tm = ViewMetadata(tmpl_out);
+      assert(find_camera_metadata_ro_entry(tm, ANDROID_CONTROL_AE_MODE, &e) == 0);
+      assert(find_camera_metadata_ro_entry(tm, ANDROID_SENSOR_EXPOSURE_TIME, &e) != 0);
+      assert(find_camera_metadata_ro_entry(tm, ANDROID_SENSOR_SENSITIVITY, &e) != 0);
+      assert(find_camera_metadata_ro_entry(tm, ANDROID_SENSOR_FRAME_DURATION, &e) != 0);
+    }
+
+    std::vector<uint8_t> man_tmpl_out;
+    assert(!SanitizeDefaultTemplateBytes(0, /*MANUAL=*/6, tmpl_in.data(), tmpl_in.size(),
+                                         &man_tmpl_out));
+  }
+
+  // 3. Request state tracking: Auto strip, Manual clamp, delta inheritance, Manual->Auto 0/0 reset.
+  FrameManualSensorState ms;
+  ms.Reset();
+  {
+    // Steady-state Auto strips 10 ms / ISO 50.
+    camera_metadata_t* r1 = allocate_camera_metadata(8, 256);
+    const uint8_t cm_auto = ANDROID_CONTROL_MODE_AUTO;
+    const uint8_t ae_on = ANDROID_CONTROL_AE_MODE_ON;
+    const int64_t exp = 10000000LL;
+    const int32_t iso = 50;
+    assert(add_camera_metadata_entry(r1, ANDROID_CONTROL_MODE, &cm_auto, 1) == 0);
+    assert(add_camera_metadata_entry(r1, ANDROID_CONTROL_AE_MODE, &ae_on, 1) == 0);
+    assert(add_camera_metadata_entry(r1, ANDROID_SENSOR_EXPOSURE_TIME, &exp, 1) == 0);
+    assert(add_camera_metadata_entry(r1, ANDROID_SENSOR_SENSITIVITY, &iso, 1) == 0);
+    auto r1_buf = PackMetadata(r1);
+    free_camera_metadata(r1);
+
+    std::vector<uint8_t> r1_out;
+    assert(ms.SanitizeRequestBytes(0, r1_buf.data(), r1_buf.size(), true, 1, &r1_out));
+    assert(!ms.IsManualAeForFrame(1));
+    const camera_metadata_t* m1 = ViewMetadata(r1_out);
+    assert(find_camera_metadata_ro_entry(m1, ANDROID_SENSOR_EXPOSURE_TIME, &e) != 0);
+    assert(find_camera_metadata_ro_entry(m1, ANDROID_SENSOR_SENSITIVITY, &e) != 0);
+
+    // Manual AE (AE_MODE=OFF) clamps 500 ms / ISO 9999 -> 200 ms / ISO 3500 (Cam 0) or 1166 (Cam 1).
+    camera_metadata_t* r2 = allocate_camera_metadata(8, 256);
+    const uint8_t ae_off = ANDROID_CONTROL_AE_MODE_OFF;
+    const int64_t high_exp = 500000000LL;
+    const int32_t high_iso = 9999;
+    assert(add_camera_metadata_entry(r2, ANDROID_CONTROL_AE_MODE, &ae_off, 1) == 0);
+    assert(add_camera_metadata_entry(r2, ANDROID_SENSOR_EXPOSURE_TIME, &high_exp, 1) == 0);
+    assert(add_camera_metadata_entry(r2, ANDROID_SENSOR_SENSITIVITY, &high_iso, 1) == 0);
+    auto r2_buf = PackMetadata(r2);
+    free_camera_metadata(r2);
+
+    std::vector<uint8_t> r2_out;
+    assert(ms.SanitizeRequestBytes(0, r2_buf.data(), r2_buf.size(), true, 2, &r2_out));
+    assert(ms.IsManualAeForFrame(2));
+    const camera_metadata_t* m2 = ViewMetadata(r2_out);
+    assert(find_camera_metadata_ro_entry(m2, ANDROID_SENSOR_EXPOSURE_TIME, &e) == 0 &&
+           e.data.i64[0] == kMaxVerifiedManualExposureNs);
+    assert(find_camera_metadata_ro_entry(m2, ANDROID_SENSOR_SENSITIVITY, &e) == 0 &&
+           e.data.i32[0] == 3500);
+
+    // Empty delta preserves latched Manual AE.
+    std::vector<uint8_t> r3_out;
+    assert(!ms.SanitizeRequestBytes(0, nullptr, 0, true, 3, &r3_out));
+    assert(ms.IsManualAeForFrame(3));
+
+    // Manual -> Auto transition injects one-shot 0 / 0 unlock, then steady Auto strips again.
+    std::vector<uint8_t> r4_out;
+    assert(ms.SanitizeRequestBytes(0, r1_buf.data(), r1_buf.size(), true, 4, &r4_out));
+    assert(!ms.IsManualAeForFrame(4));
+    const camera_metadata_t* m4 = ViewMetadata(r4_out);
+    assert(find_camera_metadata_ro_entry(m4, ANDROID_SENSOR_EXPOSURE_TIME, &e) == 0 &&
+           e.data.i64[0] == 0LL);
+    assert(find_camera_metadata_ro_entry(m4, ANDROID_SENSOR_SENSITIVITY, &e) == 0 &&
+           e.data.i32[0] == 0);
+
+    std::vector<uint8_t> r5_out;
+    assert(ms.SanitizeRequestBytes(0, r1_buf.data(), r1_buf.size(), true, 5, &r5_out));
+    const camera_metadata_t* m5 = ViewMetadata(r5_out);
+    assert(find_camera_metadata_ro_entry(m5, ANDROID_SENSOR_EXPOSURE_TIME, &e) != 0);
+    assert(find_camera_metadata_ro_entry(m5, ANDROID_SENSOR_SENSITIVITY, &e) != 0);
+
+    // Camera 1 ISO clamp check (1166).
+    FrameManualSensorState ms1;
+    ms1.Reset();
+    std::vector<uint8_t> cam1_out;
+    assert(ms1.SanitizeRequestBytes(1, r2_buf.data(), r2_buf.size(), true, 1, &cam1_out));
+    const camera_metadata_t* m1_clamp = ViewMetadata(cam1_out);
+    assert(find_camera_metadata_ro_entry(m1_clamp, ANDROID_SENSOR_SENSITIVITY, &e) == 0 &&
+           e.data.i32[0] == 1166);
+  }
+
+  // 4. 1-frame CaptureResult exposure/ISO alignment + NoiseProfile consistency (fn=55..60).
+  {
+    FrameManualSensorState res_state;
+    res_state.Reset();
+    auto make_manual_res = [](int64_t exp_ns, int32_t iso_val) {
+      camera_metadata_t* r = allocate_camera_metadata(8, 256);
+      const uint8_t ae_off = ANDROID_CONTROL_AE_MODE_OFF;
+      assert(add_camera_metadata_entry(r, ANDROID_CONTROL_AE_MODE, &ae_off, 1) == 0);
+      assert(add_camera_metadata_entry(r, ANDROID_SENSOR_EXPOSURE_TIME, &exp_ns, 1) == 0);
+      assert(add_camera_metadata_entry(r, ANDROID_SENSOR_SENSITIVITY, &iso_val, 1) == 0);
+      auto buf = PackMetadata(r);
+      free_camera_metadata(r);
+      return buf;
+    };
+
+    const struct {
+      uint32_t fn;
+      int64_t raw_exp;
+      int32_t raw_iso;
+      int64_t want_exp;
+      int32_t want_iso;
+      bool want_changed;
+    } seq[] = {
+        {55, 5000000LL, 100, 5000000LL, 100, false},
+        {56, 5000000LL, 100, 5000000LL, 100, false},
+        {57, 5000000LL, 100, 5000000LL, 100, false},
+        {58, 40000000LL, 800, 5000000LL, 100, true},
+        {59, 40000000LL, 800, 40000000LL, 800, false},
+        {60, 40000000LL, 800, 40000000LL, 800, false},
+    };
+
+    double np100[8] = {};
+    double np800[8] = {};
+    assert(ComputeSensorNoiseProfile(1, 100, np100));
+    assert(ComputeSensorNoiseProfile(1, 800, np800));
+
+    for (const auto& step : seq) {
+      auto rbuf = make_manual_res(step.raw_exp, step.raw_iso);
+      int64_t obs_exp = 0;
+      int32_t obs_iso = 0;
+      bool obs_ae_off = false;
+      assert(InspectResultExposureAndAe(rbuf.data(), rbuf.size(), &obs_exp, &obs_iso, &obs_ae_off));
+      assert(obs_ae_off);
+      int64_t aligned_exp = 0;
+      int32_t aligned_iso = 0;
+      const bool chg = res_state.AlignResultExposure(step.fn, /*req_manual=*/true, obs_ae_off,
+                                                     obs_exp, obs_iso, &aligned_exp, &aligned_iso);
+      assert(chg == step.want_changed);
+      assert(aligned_exp == step.want_exp && aligned_iso == step.want_iso);
+
+      std::vector<uint8_t> san_out;
+      assert(SanitizeCaptureResultBytes(1, /*has_raw16=*/true, /*front_raw=*/true,
+                                        /*req_manual_color=*/false, rbuf.data(), rbuf.size(),
+                                        &san_out, chg ? aligned_exp : 0, chg ? aligned_iso : 0));
+      const camera_metadata_t* rm = ViewMetadata(san_out);
+      assert(find_camera_metadata_ro_entry(rm, ANDROID_SENSOR_EXPOSURE_TIME, &e) == 0 &&
+             e.data.i64[0] == step.want_exp);
+      assert(find_camera_metadata_ro_entry(rm, ANDROID_SENSOR_SENSITIVITY, &e) == 0 &&
+             e.data.i32[0] == step.want_iso);
+      assert(find_camera_metadata_ro_entry(rm, ANDROID_SENSOR_NOISE_PROFILE, &e) == 0);
+      const double* expected_np = (step.want_iso == 100) ? np100 : np800;
+      assert(std::fabs(e.data.d[0] - expected_np[0]) < 1e-12);
+    }
+
+    // flush() clears stale result history so next post-flush frame is not delayed.
+    res_state.ResetResultHistory();
+    int64_t post_exp = 0;
+    int32_t post_iso = 0;
+    assert(!res_state.AlignResultExposure(61, true, true, 5000000LL, 100, &post_exp, &post_iso));
+    assert(post_exp == 5000000LL && post_iso == 100);
+
+    // 1. Partial-result replay idempotence for the same frame_number.
+    res_state.ResetResultHistory();
+    int64_t e70 = 0, e71_a = 0, e71_b = 0;
+    int32_t i70 = 0, i71_a = 0, i71_b = 0;
+    assert(!res_state.AlignResultExposure(70, true, true, 5000000LL, 100, &e70, &i70));
+    assert(e70 == 5000000LL && i70 == 100);
+    assert(res_state.AlignResultExposure(71, true, true, 40000000LL, 800, &e71_a, &i71_a));
+    assert(e71_a == 5000000LL && i71_a == 100);
+    assert(res_state.AlignResultExposure(71, true, true, 40000000LL, 800, &e71_b, &i71_b));
+    assert(e71_b == 5000000LL && i71_b == 100);
+
+    // 2. Frame-number gap handling: skipping 72 prevents smearing stale 71 onto 73,
+    //    while consecutive 74 still aligns cleanly to 73.
+    int64_t e73 = 0, e74 = 0;
+    int32_t i73 = 0, i74 = 0;
+    assert(!res_state.AlignResultExposure(73, true, true, 10000000LL, 200, &e73, &i73));
+    assert(e73 == 10000000LL && i73 == 200);
+    assert(res_state.AlignResultExposure(74, true, true, 20000000LL, 400, &e74, &i74));
+    assert(e74 == 10000000LL && i74 == 200);
+
+    // 3. 64-slot ring wraparound collision safety: frame 10 occupies slot 10,
+    //    and frame 75 checks slot (75-1)&63 == 10 whose frame_number != 74.
+    res_state.ResetResultHistory();
+    int64_t e10 = 0, e75 = 0;
+    int32_t i10 = 0, i75 = 0;
+    assert(!res_state.AlignResultExposure(10, true, true, 5000000LL, 100, &e10, &i10));
+    assert(!res_state.AlignResultExposure(75, true, true, 40000000LL, 800, &e75, &i75));
+    assert(e75 == 40000000LL && i75 == 800);
+
+    // 4. ResetResultHistory() isolation after frame 80 before frame 81.
+    int64_t e80 = 0, e81 = 0;
+    int32_t i80 = 0, i81 = 0;
+    assert(!res_state.AlignResultExposure(80, true, true, 5000000LL, 100, &e80, &i80));
+    res_state.ResetResultHistory();
+    assert(!res_state.AlignResultExposure(81, true, true, 40000000LL, 800, &e81, &i81));
+    assert(e81 == 40000000LL && i81 == 800);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -343,6 +628,7 @@ int main() {
   test_lens_sanitization_and_valid_preservation();
   test_manual_awb_ccm_ring_and_yuv_flat_lsc_invariant();
   test_front_raw16_property_gate();
-  std::printf("ALL 5 RAW METADATA TESTS PASSED\n");
+  test_manual_sensor_characteristics_request_and_result_alignment();
+  std::printf("ALL 6 RAW METADATA TESTS PASSED\n");
   return 0;
 }

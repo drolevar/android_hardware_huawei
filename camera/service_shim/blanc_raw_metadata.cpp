@@ -208,6 +208,109 @@ bool NeedsShadingMapSizeUpdate(const camera_metadata_t* meta) {
          entry.data.i32[1] != kShadingMapRows;
 }
 
+bool ShouldStripManualTagInAuto(uint32_t tag, const camera_metadata_t* meta) {
+  camera_metadata_ro_entry_t entry{};
+  return find_camera_metadata_ro_entry(meta, tag, &entry) == 0;
+}
+
+bool AppendMissingInt32Keys(camera_metadata_t* dst,
+                            uint32_t tag,
+                            const std::vector<int32_t>& required,
+                            bool require_existing) {
+  camera_metadata_ro_entry_t entry{};
+  const int32_t* ptr = nullptr;
+  size_t cnt = 0;
+  if (find_camera_metadata_ro_entry(dst, tag, &entry) == 0 && entry.type == TYPE_INT32) {
+    ptr = entry.data.i32;
+    cnt = entry.count;
+  } else if (require_existing) {
+    return true;
+  }
+  std::vector<int32_t> copy;
+  if (ptr != nullptr && cnt > 0) {
+    copy.assign(ptr, ptr + cnt);
+  }
+  return AppendMissingIntList(dst, tag, TYPE_INT32, copy.data(), copy.size(), required);
+}
+
+bool AppendMissingCapability(camera_metadata_t* dst, uint8_t capability) {
+  camera_metadata_ro_entry_t cap_entry{};
+  std::vector<uint8_t> cap_copy;
+  if (find_camera_metadata_ro_entry(
+          dst, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, &cap_entry) == 0 &&
+      cap_entry.type == TYPE_BYTE && cap_entry.count > 0) {
+    cap_copy.assign(cap_entry.data.u8, cap_entry.data.u8 + cap_entry.count);
+  }
+  if (ContainsValue(cap_copy.data(), cap_copy.size(), capability)) {
+    return true;
+  }
+  cap_copy.push_back(capability);
+  return UpsertEntry(dst, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, cap_copy.data(),
+                     cap_copy.size());
+}
+
+bool ClampManualExposureTags(int camera_id,
+                             const camera_metadata_t* src,
+                             camera_metadata_t* dst,
+                             bool* out_modified) {
+  const int64_t min_exp =
+      (camera_id == 0) ? kCam0MinManualExposureNs : kCam1MinManualExposureNs;
+  const int32_t max_iso = (camera_id == 0) ? kCam0MaxManualIso : kCam1MaxManualIso;
+
+  bool has_exp = false;
+  int64_t clamped_exp = 0;
+  bool need_exp = false;
+  camera_metadata_ro_entry_t entry{};
+  if (find_camera_metadata_ro_entry(src, ANDROID_SENSOR_EXPOSURE_TIME, &entry) == 0 &&
+      entry.type == TYPE_INT64 && entry.count > 0) {
+    has_exp = true;
+    const int64_t orig_exp = entry.data.i64[0];
+    clamped_exp = std::clamp(orig_exp, min_exp, kMaxVerifiedManualExposureNs);
+    need_exp = (clamped_exp != orig_exp);
+  }
+
+  int32_t clamped_iso = 0;
+  bool need_iso = false;
+  if (find_camera_metadata_ro_entry(src, ANDROID_SENSOR_SENSITIVITY, &entry) == 0 &&
+      entry.type == TYPE_INT32 && entry.count > 0) {
+    const int32_t orig_iso = entry.data.i32[0];
+    clamped_iso = std::clamp(orig_iso, kMinManualIso, max_iso);
+    need_iso = (clamped_iso != orig_iso);
+  }
+
+  int64_t clamped_dur = 0;
+  bool need_dur = false;
+  if (find_camera_metadata_ro_entry(src, ANDROID_SENSOR_FRAME_DURATION, &entry) == 0 &&
+      entry.type == TYPE_INT64 && entry.count > 0) {
+    const int64_t orig_dur = entry.data.i64[0];
+    if (orig_dur > 0) {
+      const int64_t dur_min = has_exp ? clamped_exp : min_exp;
+      clamped_dur = std::clamp(orig_dur, dur_min, kVerifiedMaxFrameDurationNs);
+      need_dur = (clamped_dur != orig_dur);
+    }
+  }
+
+  const bool modified = need_exp || need_iso || need_dur;
+  if (out_modified != nullptr) {
+    *out_modified = modified;
+  }
+  if (!modified || dst == nullptr) {
+    return true;
+  }
+
+  bool ok = true;
+  if (need_exp) {
+    ok = ok && UpsertEntry(dst, ANDROID_SENSOR_EXPOSURE_TIME, &clamped_exp, 1);
+  }
+  if (need_iso) {
+    ok = ok && UpsertEntry(dst, ANDROID_SENSOR_SENSITIVITY, &clamped_iso, 1);
+  }
+  if (need_dur) {
+    ok = ok && UpsertEntry(dst, ANDROID_SENSOR_FRAME_DURATION, &clamped_dur, 1);
+  }
+  return ok;
+}
+
 bool CompactMetadata(camera_metadata_t* dst, std::vector<uint8_t>* out_rewritten) {
   if (sort_camera_metadata(dst) != 0) {
     return false;
@@ -225,6 +328,281 @@ bool CompactMetadata(camera_metadata_t* dst, std::vector<uint8_t>* out_rewritten
 }
 
 }  // namespace
+
+void FrameManualSensorState::Reset() {
+  last_control_mode = ANDROID_CONTROL_MODE_AUTO;
+  last_ae_mode = ANDROID_CONTROL_AE_MODE_ON;
+  was_manual_ae = false;
+  for (auto& slot : req_slots) {
+    slot = ReqSlot{};
+  }
+  ResetResultHistory();
+}
+
+void FrameManualSensorState::ResetResultHistory() {
+  for (auto& slot : res_slots) {
+    slot = ResSlot{};
+  }
+}
+
+bool FrameManualSensorState::SanitizeRequestBytes(int camera_id,
+                                                  const uint8_t* ptr,
+                                                  size_t len,
+                                                  bool record_frame,
+                                                  uint32_t frame_number,
+                                                  std::vector<uint8_t>* out_rewritten) {
+  if ((camera_id != 0 && camera_id != 1) || out_rewritten == nullptr) {
+    return false;
+  }
+
+  ValidatedMetadataView view;
+  if (ptr != nullptr && len > 0) {
+    if (!view.Init(ptr, len)) {
+      return false;
+    }
+    camera_metadata_ro_entry_t entry{};
+    if (find_camera_metadata_ro_entry(view.meta, ANDROID_CONTROL_MODE, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count > 0) {
+      last_control_mode = entry.data.u8[0];
+    }
+    if (find_camera_metadata_ro_entry(view.meta, ANDROID_CONTROL_AE_MODE, &entry) == 0 &&
+        entry.type == TYPE_BYTE && entry.count > 0) {
+      last_ae_mode = entry.data.u8[0];
+    }
+  }
+
+  const bool is_manual_ae = (last_control_mode == ANDROID_CONTROL_MODE_OFF) ||
+                            (last_ae_mode == ANDROID_CONTROL_AE_MODE_OFF);
+  const bool transitioning_to_auto = (was_manual_ae && !is_manual_ae);
+  was_manual_ae = is_manual_ae;
+  if (record_frame) {
+    ReqSlot& slot = req_slots[frame_number & (kCapacity - 1)];
+    slot.frame_number = frame_number;
+    slot.is_manual_ae = is_manual_ae;
+    slot.valid = true;
+  }
+
+  if (view.meta == nullptr) {
+    return false;
+  }
+
+  if (!is_manual_ae) {
+    const bool has_exp = ShouldStripManualTagInAuto(ANDROID_SENSOR_EXPOSURE_TIME, view.meta);
+    const bool has_iso = ShouldStripManualTagInAuto(ANDROID_SENSOR_SENSITIVITY, view.meta);
+    const bool has_dur = ShouldStripManualTagInAuto(ANDROID_SENSOR_FRAME_DURATION, view.meta);
+    if (!transitioning_to_auto && !has_exp && !has_iso && !has_dur) {
+      return false;
+    }
+
+    camera_metadata_t* dst = allocate_camera_metadata(
+        get_camera_metadata_entry_count(view.meta) + 8,
+        get_camera_metadata_data_count(view.meta) + 256);
+    if (dst == nullptr) {
+      ALOGE("SanitizeRequestBytes: failed to allocate camera_metadata_t");
+      return false;
+    }
+    if (append_camera_metadata(dst, view.meta) != 0) {
+      free_camera_metadata(dst);
+      return false;
+    }
+
+    bool ok = NeedsDeleteLensEntry(dst, ANDROID_SENSOR_FRAME_DURATION, has_dur);
+    if (transitioning_to_auto) {
+      // One-shot cmd=110(0) / cmd=109(0) clears HiISP160 manual AE latch on Manual->Auto.
+      const int64_t zero_exp = 0LL;
+      const int32_t zero_iso = 0;
+      ok = ok && UpsertEntry(dst, ANDROID_SENSOR_EXPOSURE_TIME, &zero_exp, 1);
+      ok = ok && UpsertEntry(dst, ANDROID_SENSOR_SENSITIVITY, &zero_iso, 1);
+    } else {
+      ok = ok && NeedsDeleteLensEntry(dst, ANDROID_SENSOR_EXPOSURE_TIME, has_exp);
+      ok = ok && NeedsDeleteLensEntry(dst, ANDROID_SENSOR_SENSITIVITY, has_iso);
+    }
+
+    const bool compact_ok = ok && CompactMetadata(dst, out_rewritten);
+    free_camera_metadata(dst);
+    return compact_ok;
+  }
+
+  bool needs_clamp = false;
+  ClampManualExposureTags(camera_id, view.meta, nullptr, &needs_clamp);
+  if (!needs_clamp) {
+    return false;
+  }
+
+  camera_metadata_t* dst = allocate_camera_metadata(
+      get_camera_metadata_entry_count(view.meta) + 4,
+      get_camera_metadata_data_count(view.meta) + 128);
+  if (dst == nullptr) {
+    ALOGE("SanitizeRequestBytes: failed to allocate clamp buffer");
+    return false;
+  }
+  if (append_camera_metadata(dst, view.meta) != 0) {
+    free_camera_metadata(dst);
+    return false;
+  }
+  bool ok = ClampManualExposureTags(camera_id, view.meta, dst, nullptr);
+  const bool compact_ok = ok && CompactMetadata(dst, out_rewritten);
+  free_camera_metadata(dst);
+  return compact_ok;
+}
+
+bool FrameManualSensorState::IsManualAeForFrame(uint32_t frame_number) const {
+  const ReqSlot& slot = req_slots[frame_number & (kCapacity - 1)];
+  if (slot.valid && slot.frame_number == frame_number) {
+    return slot.is_manual_ae;
+  }
+  return (last_control_mode == ANDROID_CONTROL_MODE_OFF) ||
+         (last_ae_mode == ANDROID_CONTROL_AE_MODE_OFF);
+}
+
+bool FrameManualSensorState::AlignResultExposure(uint32_t frame_number,
+                                                 bool req_manual_ae,
+                                                 bool res_manual_ae,
+                                                 int64_t raw_exp_ns,
+                                                 int32_t raw_iso,
+                                                 int64_t* out_exp_ns,
+                                                 int32_t* out_iso) {
+  if (out_exp_ns == nullptr || out_iso == nullptr) {
+    return false;
+  }
+  const bool manual = req_manual_ae || res_manual_ae;
+  const ResSlot& pred = res_slots[(frame_number - 1U) & (kCapacity - 1)];
+  const bool has_exact_pred =
+      (frame_number > 0U) && pred.valid && (pred.frame_number + 1U == frame_number);
+  if (manual && has_exact_pred) {
+    *out_exp_ns = pred.raw_exp_ns;
+    *out_iso = pred.raw_iso;
+  } else {
+    *out_exp_ns = raw_exp_ns;
+    *out_iso = raw_iso;
+  }
+  ResSlot& cur = res_slots[frame_number & (kCapacity - 1)];
+  cur.frame_number = frame_number;
+  cur.raw_exp_ns = raw_exp_ns;
+  cur.raw_iso = raw_iso;
+  cur.aligned_exp_ns = *out_exp_ns;
+  cur.aligned_iso = *out_iso;
+  cur.aligned_changed = (*out_exp_ns != raw_exp_ns) || (*out_iso != raw_iso);
+  cur.valid = true;
+  return cur.aligned_changed;
+}
+
+bool SanitizeDefaultTemplateBytes(int camera_id,
+                                  int32_t template_type,
+                                  const uint8_t* ptr,
+                                  size_t len,
+                                  std::vector<uint8_t>* out_rewritten) {
+  if (out_rewritten == nullptr || (camera_id != 0 && camera_id != 1)) {
+    return false;
+  }
+  ValidatedMetadataView view;
+  if (!view.Init(ptr, len)) {
+    return false;
+  }
+  constexpr int32_t kTemplateManual = 6;
+  const camera_metadata_t* meta = view.meta;
+
+  if (template_type != kTemplateManual) {
+    const bool has_exp = ShouldStripManualTagInAuto(ANDROID_SENSOR_EXPOSURE_TIME, meta);
+    const bool has_iso = ShouldStripManualTagInAuto(ANDROID_SENSOR_SENSITIVITY, meta);
+    const bool has_dur = ShouldStripManualTagInAuto(ANDROID_SENSOR_FRAME_DURATION, meta);
+    if (!has_exp && !has_iso && !has_dur) {
+      return false;
+    }
+    camera_metadata_t* dst = allocate_camera_metadata(
+        get_camera_metadata_entry_count(meta) + 4,
+        get_camera_metadata_data_count(meta) + 64);
+    if (dst == nullptr) {
+      return false;
+    }
+    if (append_camera_metadata(dst, meta) != 0) {
+      free_camera_metadata(dst);
+      return false;
+    }
+    bool ok = true;
+    ok = ok && NeedsDeleteLensEntry(dst, ANDROID_SENSOR_EXPOSURE_TIME, has_exp);
+    ok = ok && NeedsDeleteLensEntry(dst, ANDROID_SENSOR_SENSITIVITY, has_iso);
+    ok = ok && NeedsDeleteLensEntry(dst, ANDROID_SENSOR_FRAME_DURATION, has_dur);
+    const bool compact_ok = ok && CompactMetadata(dst, out_rewritten);
+    free_camera_metadata(dst);
+    return compact_ok;
+  }
+
+  bool needs_clamp = false;
+  ClampManualExposureTags(camera_id, meta, nullptr, &needs_clamp);
+  if (!needs_clamp) {
+    return false;
+  }
+  camera_metadata_t* dst = allocate_camera_metadata(
+      get_camera_metadata_entry_count(meta) + 4,
+      get_camera_metadata_data_count(meta) + 64);
+  if (dst == nullptr) {
+    return false;
+  }
+  if (append_camera_metadata(dst, meta) != 0) {
+    free_camera_metadata(dst);
+    return false;
+  }
+  const bool ok = ClampManualExposureTags(camera_id, meta, dst, nullptr) &&
+                  CompactMetadata(dst, out_rewritten);
+  free_camera_metadata(dst);
+  return ok;
+}
+
+bool InspectResultExposureAndAe(const uint8_t* ptr,
+                                size_t len,
+                                int64_t* out_exp_ns,
+                                int32_t* out_iso,
+                                bool* out_res_manual_ae) {
+  if (out_exp_ns != nullptr) {
+    *out_exp_ns = 0;
+  }
+  if (out_iso != nullptr) {
+    *out_iso = 0;
+  }
+  if (out_res_manual_ae != nullptr) {
+    *out_res_manual_ae = false;
+  }
+  ValidatedMetadataView view;
+  if (!view.Init(ptr, len)) {
+    return false;
+  }
+  const camera_metadata_t* meta = view.meta;
+
+  bool manual_ae = false;
+  camera_metadata_ro_entry_t entry{};
+  if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_MODE, &entry) == 0 &&
+      entry.type == TYPE_BYTE && entry.count > 0 &&
+      entry.data.u8[0] == ANDROID_CONTROL_MODE_OFF) {
+    manual_ae = true;
+  }
+  if (find_camera_metadata_ro_entry(meta, ANDROID_CONTROL_AE_MODE, &entry) == 0 &&
+      entry.type == TYPE_BYTE && entry.count > 0 &&
+      entry.data.u8[0] == ANDROID_CONTROL_AE_MODE_OFF) {
+    manual_ae = true;
+  }
+  if (out_res_manual_ae != nullptr) {
+    *out_res_manual_ae = manual_ae;
+  }
+
+  int64_t exp_ns = 0;
+  if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_EXPOSURE_TIME, &entry) == 0 &&
+      entry.type == TYPE_INT64 && entry.count > 0) {
+    exp_ns = entry.data.i64[0];
+  }
+  int32_t iso = 0;
+  if (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_SENSITIVITY, &entry) == 0 &&
+      entry.type == TYPE_INT32 && entry.count > 0) {
+    iso = entry.data.i32[0];
+  }
+  if (out_exp_ns != nullptr) {
+    *out_exp_ns = exp_ns;
+  }
+  if (out_iso != nullptr) {
+    *out_iso = iso;
+  }
+  return exp_ns > 0 && iso > 0;
+}
 
 void FrameColorControlRing::Reset() {
   last_awb_mode = ANDROID_CONTROL_AWB_MODE_AUTO;
@@ -417,7 +795,8 @@ bool SanitizeCharacteristicsBytes(int camera_id,
                                   bool front_raw_enabled,
                                   const uint8_t* ptr,
                                   size_t len,
-                                  std::vector<uint8_t>* out_rewritten) {
+                                  std::vector<uint8_t>* out_rewritten,
+                                  bool manual_sensor_enabled) {
   if (out_rewritten == nullptr || (camera_id != 0 && camera_id != 1)) {
     return false;
   }
@@ -452,13 +831,14 @@ bool SanitizeCharacteristicsBytes(int camera_id,
            meta, ANDROID_SENSOR_INFO_LENS_SHADING_APPLIED, &entry) != 0 ||
        entry.type != TYPE_BYTE || entry.count == 0);
 
-  if (!bad_intrinsic && !bad_pose && !need_shading_size && !raw_contract_active) {
+  if (!bad_intrinsic && !bad_pose && !need_shading_size && !raw_contract_active &&
+      !manual_sensor_enabled) {
     return false;
   }
 
-  // Allocate generous headroom for potential 3264x2448 stream/matrix/key appends.
+  // Allocate generous headroom for potential 3264x2448 stream/matrix/key/manual_sensor appends.
   camera_metadata_t* dst = allocate_camera_metadata(
-      get_camera_metadata_entry_count(meta) + 24,
+      get_camera_metadata_entry_count(meta) + 32,
       get_camera_metadata_data_count(meta) + 2048);
   if (dst == nullptr) {
     ALOGE("SanitizeCharacteristicsBytes: failed to allocate camera_metadata_t");
@@ -529,15 +909,6 @@ bool SanitizeCharacteristicsBytes(int camera_id,
     }
 
     if (ok) {
-      camera_metadata_ro_entry_t rk_entry{};
-      const int32_t* rk_ptr = nullptr;
-      size_t rk_cnt = 0;
-      if (find_camera_metadata_ro_entry(dst, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, &rk_entry) ==
-              0 &&
-          rk_entry.type == TYPE_INT32) {
-        rk_ptr = rk_entry.data.i32;
-        rk_cnt = rk_entry.count;
-      }
       const std::vector<int32_t> required_result_keys = {
           static_cast<int32_t>(ANDROID_SENSOR_NOISE_PROFILE),
           static_cast<int32_t>(ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL),
@@ -547,52 +918,24 @@ bool SanitizeCharacteristicsBytes(int camera_id,
           static_cast<int32_t>(ANDROID_STATISTICS_LENS_SHADING_CORRECTION_MAP),
           static_cast<int32_t>(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE),
       };
-      std::vector<int32_t> rk_copy;
-      if (rk_ptr != nullptr && rk_cnt > 0) {
-        rk_copy.assign(rk_ptr, rk_ptr + rk_cnt);
-      }
-      ok = AppendMissingIntList(dst, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, TYPE_INT32,
-                                rk_copy.data(), rk_copy.size(), required_result_keys);
+      ok = AppendMissingInt32Keys(dst, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, required_result_keys,
+                                  /*require_existing=*/false);
     }
 
     if (ok) {
-      camera_metadata_ro_entry_t ck_entry{};
-      if (find_camera_metadata_ro_entry(
-              dst, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, &ck_entry) == 0 &&
-          ck_entry.type == TYPE_INT32) {
-        const std::vector<int32_t> required_char_keys = {
-            static_cast<int32_t>(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
-            static_cast<int32_t>(ANDROID_SENSOR_BLACK_LEVEL_PATTERN),
-            static_cast<int32_t>(ANDROID_SENSOR_INFO_WHITE_LEVEL),
-            static_cast<int32_t>(ANDROID_SENSOR_INFO_LENS_SHADING_APPLIED),
-            static_cast<int32_t>(ANDROID_LENS_INFO_SHADING_MAP_SIZE),
-        };
-        std::vector<int32_t> ck_copy(ck_entry.data.i32, ck_entry.data.i32 + ck_entry.count);
-        ok = AppendMissingIntList(dst, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, TYPE_INT32,
-                                  ck_copy.data(), ck_copy.size(), required_char_keys);
-      }
+      const std::vector<int32_t> required_char_keys = {
+          static_cast<int32_t>(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
+          static_cast<int32_t>(ANDROID_SENSOR_BLACK_LEVEL_PATTERN),
+          static_cast<int32_t>(ANDROID_SENSOR_INFO_WHITE_LEVEL),
+          static_cast<int32_t>(ANDROID_SENSOR_INFO_LENS_SHADING_APPLIED),
+          static_cast<int32_t>(ANDROID_LENS_INFO_SHADING_MAP_SIZE),
+      };
+      ok = AppendMissingInt32Keys(dst, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+                                  required_char_keys, /*require_existing=*/true);
     }
 
     if (ok && camera_id == 1 && front_raw_enabled) {
-      camera_metadata_ro_entry_t cap_entry{};
-      const uint8_t* cap_ptr = nullptr;
-      size_t cap_cnt = 0;
-      if (find_camera_metadata_ro_entry(
-              dst, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, &cap_entry) == 0 &&
-          cap_entry.type == TYPE_BYTE) {
-        cap_ptr = cap_entry.data.u8;
-        cap_cnt = cap_entry.count;
-      }
-      std::vector<uint8_t> cap_copy;
-      if (cap_ptr != nullptr && cap_cnt > 0) {
-        cap_copy.assign(cap_ptr, cap_ptr + cap_cnt);
-      }
-      const uint8_t raw_cap = ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW;
-      if (!ContainsValue(cap_copy.data(), cap_copy.size(), raw_cap)) {
-        cap_copy.push_back(raw_cap);
-        ok = UpsertEntry(dst, ANDROID_REQUEST_AVAILABLE_CAPABILITIES, cap_copy.data(),
-                         cap_copy.size());
-      }
+      ok = AppendMissingCapability(dst, ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
 
       if (ok) {
         camera_metadata_ro_entry_t sc_entry{};
@@ -672,6 +1015,69 @@ bool SanitizeCharacteristicsBytes(int camera_id,
     }
   }
 
+  if (ok && manual_sensor_enabled) {
+    ok = AppendMissingCapability(dst, ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);
+
+    if (ok) {
+      const std::vector<int32_t> required_req_keys = {
+          static_cast<int32_t>(ANDROID_SENSOR_EXPOSURE_TIME),
+          static_cast<int32_t>(ANDROID_SENSOR_SENSITIVITY),
+          static_cast<int32_t>(ANDROID_SENSOR_FRAME_DURATION),
+          static_cast<int32_t>(ANDROID_BLACK_LEVEL_LOCK),
+          static_cast<int32_t>(ANDROID_CONTROL_AE_LOCK),
+      };
+      ok = AppendMissingInt32Keys(dst, ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, required_req_keys,
+                                  /*require_existing=*/false);
+    }
+
+    if (ok) {
+      const std::vector<int32_t> required_res_keys = {
+          static_cast<int32_t>(ANDROID_SENSOR_EXPOSURE_TIME),
+          static_cast<int32_t>(ANDROID_SENSOR_SENSITIVITY),
+          static_cast<int32_t>(ANDROID_SENSOR_FRAME_DURATION),
+          static_cast<int32_t>(ANDROID_BLACK_LEVEL_LOCK),
+          static_cast<int32_t>(ANDROID_CONTROL_AE_LOCK),
+          static_cast<int32_t>(ANDROID_LENS_FOCUS_DISTANCE),
+          static_cast<int32_t>(ANDROID_LENS_FOCUS_RANGE),
+          static_cast<int32_t>(ANDROID_LENS_STATE),
+      };
+      ok = AppendMissingInt32Keys(dst, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, required_res_keys,
+                                  /*require_existing=*/false);
+    }
+
+    if (ok) {
+      const std::vector<int32_t> required_char_keys = {
+          static_cast<int32_t>(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE),
+          static_cast<int32_t>(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION),
+          static_cast<int32_t>(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE),
+          static_cast<int32_t>(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY),
+          static_cast<int32_t>(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION),
+          static_cast<int32_t>(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE),
+      };
+      ok = AppendMissingInt32Keys(dst, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+                                  required_char_keys, /*require_existing=*/true);
+    }
+
+    if (ok) {
+      int64_t min_ns =
+          (camera_id == 0) ? kCam0MinManualExposureNs : kCam1MinManualExposureNs;
+      camera_metadata_ro_entry_t exp_entry{};
+      if (find_camera_metadata_ro_entry(dst, ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, &exp_entry) ==
+              0 &&
+          exp_entry.type == TYPE_INT64 && exp_entry.count >= 2 &&
+          exp_entry.data.i64[0] > 0 && exp_entry.data.i64[0] <= 100000LL) {
+        min_ns = exp_entry.data.i64[0];
+      }
+      const int64_t range[2] = {min_ns, kMaxVerifiedManualExposureNs};
+      ok = UpsertEntry(dst, ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, range, 2);
+    }
+
+    if (ok) {
+      const int64_t max_dur = kVerifiedMaxFrameDurationNs;
+      ok = UpsertEntry(dst, ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &max_dur, 1);
+    }
+  }
+
   const bool compact_ok = ok && CompactMetadata(dst, out_rewritten);
   free_camera_metadata(dst);
   return compact_ok;
@@ -683,7 +1089,9 @@ bool SanitizeCaptureResultBytes(int camera_id,
                                 bool req_manual_color,
                                 const uint8_t* ptr,
                                 size_t len,
-                                std::vector<uint8_t>* out_rewritten) {
+                                std::vector<uint8_t>* out_rewritten,
+                                int64_t override_exposure_ns,
+                                int32_t override_iso) {
   if (out_rewritten == nullptr || (camera_id != 0 && camera_id != 1)) {
     return false;
   }
@@ -695,14 +1103,19 @@ bool SanitizeCaptureResultBytes(int camera_id,
 
   const bool bad_intrinsic = HasInvalidIntrinsicCalibration(meta);
   const bool bad_pose = HasInvalidPoseRotation(meta);
+  const bool do_exp_iso_override = (override_exposure_ns > 0 && override_iso > 0);
 
   camera_metadata_ro_entry_t iso_entry{};
   int32_t iso = 0;
-  const bool has_iso =
+  bool has_iso =
       (find_camera_metadata_ro_entry(meta, ANDROID_SENSOR_SENSITIVITY, &iso_entry) == 0 &&
        iso_entry.type == TYPE_INT32 && iso_entry.count > 0 && iso_entry.data.i32[0] > 0);
   if (has_iso) {
     iso = iso_entry.data.i32[0];
+  }
+  if (do_exp_iso_override) {
+    iso = override_iso;
+    has_iso = true;
   }
 
   const bool raw_tags_active =
@@ -739,7 +1152,8 @@ bool SanitizeCaptureResultBytes(int camera_id,
       (find_camera_metadata_ro_entry(meta, ANDROID_STATISTICS_LENS_SHADING_MAP, &lsc_entry) == 0);
   const bool do_lsc = has_raw16 ? (has_lsc_map || has_iso) : has_lsc_map;
 
-  if (!bad_intrinsic && !bad_pose && !do_raw_dynamic && !do_wb_ccm && !do_lsc) {
+  if (!bad_intrinsic && !bad_pose && !do_exp_iso_override && !do_raw_dynamic && !do_wb_ccm &&
+      !do_lsc) {
     return false;
   }
 
@@ -759,6 +1173,11 @@ bool SanitizeCaptureResultBytes(int camera_id,
   bool ok = true;
   ok = ok && NeedsDeleteLensEntry(dst, ANDROID_LENS_INTRINSIC_CALIBRATION, bad_intrinsic);
   ok = ok && NeedsDeleteLensEntry(dst, ANDROID_LENS_POSE_ROTATION, bad_pose);
+
+  if (ok && do_exp_iso_override) {
+    ok = UpsertEntry(dst, ANDROID_SENSOR_EXPOSURE_TIME, &override_exposure_ns, 1);
+    ok = ok && UpsertEntry(dst, ANDROID_SENSOR_SENSITIVITY, &override_iso, 1);
+  }
 
   if (ok && do_raw_dynamic) {
     const float dyn_bl[4] = {64.0f, 64.0f, 64.0f, 64.0f};

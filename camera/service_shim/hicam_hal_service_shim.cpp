@@ -440,7 +440,9 @@ struct MasterAiBridge {
   std::mutex state_mutex_;
   SessionPolicy session_;
   bool front_raw_enabled_ = false;
+  bool manual_sensor_enabled_ = false;
   blanc::camera::FrameColorControlRing color_controls_;
+  blanc::camera::FrameManualSensorState manual_sensor_;
   std::vector<uint8_t> last_preview_req_bytes_;
 
   std::mutex fmq_mutex_;
@@ -568,21 +570,40 @@ bool ForwardV3_2ResultLocked(
       bridge, src.fmqResultSize, src.result, backing_buffers, &ptr, &len);
   if (read_ok && len > 0 && ptr != nullptr) {
     InspectResultMetadataForHint(bridge, ptr, len);
+    int64_t raw_exp_ns = 0;
+    int32_t raw_iso = 0;
+    bool res_manual_ae = false;
+    const bool has_exp_iso = blanc::camera::InspectResultExposureAndAe(
+        ptr, len, &raw_exp_ns, &raw_iso, &res_manual_ae);
     int camera_id = -1;
     bool has_raw16 = false;
     bool front_raw_enabled = false;
     bool req_manual_color = false;
+    int64_t override_exp_ns = 0;
+    int32_t override_iso = 0;
     {
       std::lock_guard<std::mutex> state_lock(bridge->state_mutex_);
       camera_id = bridge->session_.camera_id;
       has_raw16 = bridge->session_.has_raw16;
       front_raw_enabled = bridge->front_raw_enabled_;
       req_manual_color = bridge->color_controls_.IsManualForFrame(src.frameNumber);
+      if (bridge->manual_sensor_enabled_ && has_exp_iso) {
+        const bool req_manual_ae =
+            bridge->manual_sensor_.IsManualAeForFrame(src.frameNumber);
+        int64_t aligned_exp_ns = 0;
+        int32_t aligned_iso = 0;
+        if (bridge->manual_sensor_.AlignResultExposure(
+                src.frameNumber, req_manual_ae, res_manual_ae, raw_exp_ns,
+                raw_iso, &aligned_exp_ns, &aligned_iso)) {
+          override_exp_ns = aligned_exp_ns;
+          override_iso = aligned_iso;
+        }
+      }
     }
     std::vector<uint8_t> sanitized;
     if (blanc::camera::SanitizeCaptureResultBytes(
             camera_id, has_raw16, front_raw_enabled, req_manual_color, ptr,
-            len, &sanitized)) {
+            len, &sanitized, override_exp_ns, override_iso)) {
       backing_buffers->push_back(std::move(sanitized));
       ptr = backing_buffers->back().data();
       len = backing_buffers->back().size();
@@ -744,6 +765,7 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
       std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
       bridge_->session_ = ClassifySession(camera_id_, {}, active_array_width_);
       bridge_->color_controls_.Reset();
+      bridge_->manual_sensor_.Reset();
     }
     outer_req_fmq_ = std::make_unique<RequestMetadataQueue>(
         kDefaultRequestFmqBytes, /*configureEventFlagWord=*/false);
@@ -771,7 +793,30 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
   Return<void> constructDefaultRequestSettings(
       V3_2::RequestTemplate type,
       constructDefaultRequestSettings_cb _hidl_cb) override {
-    return real_3_2_->constructDefaultRequestSettings(type, _hidl_cb);
+    bool manual_sensor_enabled = false;
+    {
+      std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
+      manual_sensor_enabled = bridge_->manual_sensor_enabled_;
+    }
+    if (!manual_sensor_enabled || (camera_id_ != 0 && camera_id_ != 1)) {
+      return real_3_2_->constructDefaultRequestSettings(type, _hidl_cb);
+    }
+    return real_3_2_->constructDefaultRequestSettings(
+        type, [this, type, &_hidl_cb](Status status,
+                                      const V3_2::CameraMetadata& settings) {
+          if (status == Status::OK && settings.size() > 0) {
+            std::vector<uint8_t> sanitized;
+            if (blanc::camera::SanitizeDefaultTemplateBytes(
+                    camera_id_, static_cast<int32_t>(type), settings.data(),
+                    settings.size(), &sanitized)) {
+              V3_2::CameraMetadata out_meta;
+              out_meta.setToExternal(sanitized.data(), sanitized.size());
+              _hidl_cb(status, out_meta);
+              return;
+            }
+          }
+          _hidl_cb(status, settings);
+        });
   }
 
   Return<void> configureStreams(
@@ -781,6 +826,7 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
       std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
       bridge_->last_preview_req_bytes_.clear();
       bridge_->color_controls_.Reset();
+      bridge_->manual_sensor_.Reset();
       std::vector<StreamDesc> descs;
       descs.reserve(requestedConfiguration.streams.size());
       for (const auto& s : requestedConfiguration.streams) {
@@ -805,6 +851,7 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
       std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
       bridge_->last_preview_req_bytes_.clear();
       bridge_->color_controls_.Reset();
+      bridge_->manual_sensor_.Reset();
       std::vector<StreamDesc> descs;
       descs.reserve(requestedConfiguration.streams.size());
       for (const auto& s : requestedConfiguration.streams) {
@@ -831,11 +878,12 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
       std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
       bridge_->last_preview_req_bytes_.clear();
       bridge_->color_controls_.Reset();
-      if (requestedConfiguration.sessionParams.size() > 0) {
+      bridge_->manual_sensor_.Reset();
+      const uint8_t* params_ptr = requestedConfiguration.sessionParams.data();
+      size_t params_len = requestedConfiguration.sessionParams.size();
+      if (params_len > 0) {
         bridge_->color_controls_.UpdateFromMetadataBytes(
-            requestedConfiguration.sessionParams.data(),
-            requestedConfiguration.sessionParams.size(),
-            /*record_frame=*/false, 0);
+            params_ptr, params_len, /*record_frame=*/false, 0);
       }
       std::vector<StreamDesc> descs;
       descs.reserve(requestedConfiguration.streams.size());
@@ -847,14 +895,29 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
       bridge_->session_ = ClassifySession(
           camera_id_, descs, active_array_width_,
           static_cast<uint32_t>(requestedConfiguration.operationMode));
+      if (bridge_->manual_sensor_enabled_ && params_len > 0 &&
+          (bridge_->session_.camera_id == 0 ||
+           bridge_->session_.camera_id == 1)) {
+        std::vector<uint8_t> manual_params;
+        if (bridge_->manual_sensor_.SanitizeRequestBytes(
+                bridge_->session_.camera_id, params_ptr, params_len,
+                /*record_frame=*/false, 0, &manual_params)) {
+          rewritten_params = std::move(manual_params);
+          params_ptr = rewritten_params.data();
+          params_len = rewritten_params.size();
+          use_rewritten = true;
+        }
+      }
       if (!bridge_->session_.has_raw16 && !bridge_->session_.is_video &&
           (bridge_->session_.camera_id == 0 ||
            bridge_->session_.camera_id == 1)) {
-        use_rewritten = RewriteMetadataBytes(
-            &bridge_->session_, MetadataOrigin::kSessionParameters,
-            requestedConfiguration.sessionParams.data(),
-            requestedConfiguration.sessionParams.size(), tag_ids_,
-            &rewritten_params);
+        std::vector<uint8_t> policy_params;
+        if (RewriteMetadataBytes(
+                &bridge_->session_, MetadataOrigin::kSessionParameters,
+                params_ptr, params_len, tag_ids_, &policy_params)) {
+          rewritten_params = std::move(policy_params);
+          use_rewritten = true;
+        }
       }
     }
 
@@ -975,13 +1038,21 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
     return real_3_2_->getCaptureResultMetadataQueue(_hidl_cb);
   }
 
-  Return<Status> flush() override { return real_3_2_->flush(); }
+  Return<Status> flush() override {
+    const Status st = real_3_2_->flush();
+    {
+      std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
+      bridge_->manual_sensor_.ResetResultHistory();
+    }
+    return st;
+  }
 
   Return<void> close() override {
     {
       std::lock_guard<std::mutex> state_lock(bridge_->state_mutex_);
       bridge_->last_preview_req_bytes_.clear();
       bridge_->color_controls_.Reset();
+      bridge_->manual_sensor_.Reset();
     }
     return real_3_2_->close();
   }
@@ -1042,6 +1113,19 @@ class BlancCameraDeviceSession final : public V3_4::ICameraDeviceSession {
     // RAW16/video bypasses so CaptureResult sanitization honors app overrides.
     bridge_->color_controls_.UpdateFromMetadataBytes(
         slice_ptr, slice_len, /*record_frame=*/true, src.frameNumber);
+
+    if (bridge_->manual_sensor_enabled_ &&
+        (bridge_->session_.camera_id == 0 ||
+         bridge_->session_.camera_id == 1)) {
+      std::vector<uint8_t> manual_sanitized;
+      if (bridge_->manual_sensor_.SanitizeRequestBytes(
+              bridge_->session_.camera_id, slice_ptr, slice_len,
+              /*record_frame=*/true, src.frameNumber, &manual_sanitized)) {
+        backing_buffers->push_back(std::move(manual_sanitized));
+        slice_ptr = backing_buffers->back().data();
+        slice_len = backing_buffers->back().size();
+      }
+    }
 
     bool is_from_cache = false;
     if (slice_len == 0 && !bridge_->session_.has_raw16 &&
@@ -1110,14 +1194,17 @@ class BlancCameraDevice final : public V3_2::ICameraDevice {
       getCameraCharacteristics_cb _hidl_cb) override {
     const bool front_raw_enabled =
         property_get_bool(blanc::camera::kPropFrontRaw, false);
+    const bool manual_sensor_enabled =
+        property_get_bool(blanc::camera::kPropManualSensor, true);
     return real_device_->getCameraCharacteristics(
-        [this, front_raw_enabled, &_hidl_cb](
+        [this, front_raw_enabled, manual_sensor_enabled, &_hidl_cb](
             Status status, const V3_2::CameraMetadata& characteristics) {
           if (status == Status::OK && characteristics.size() > 0) {
             std::vector<uint8_t> sanitized;
             if (blanc::camera::SanitizeCharacteristicsBytes(
                     camera_id_, front_raw_enabled, characteristics.data(),
-                    characteristics.size(), &sanitized)) {
+                    characteristics.size(), &sanitized,
+                    manual_sensor_enabled)) {
               V3_2::CameraMetadata out_meta;
               out_meta.setToExternal(sanitized.data(), sanitized.size());
               CacheActiveArrayWidth(out_meta);
@@ -1139,10 +1226,13 @@ class BlancCameraDevice final : public V3_2::ICameraDevice {
     EnsureActiveArrayWidthCached();
     const bool front_raw_enabled =
         property_get_bool(blanc::camera::kPropFrontRaw, false);
+    const bool manual_sensor_enabled =
+        property_get_bool(blanc::camera::kPropManualSensor, true);
     auto bridge = std::make_shared<MasterAiBridge>(tag_ids_);
     {
       std::lock_guard<std::mutex> state_lock(bridge->state_mutex_);
       bridge->front_raw_enabled_ = front_raw_enabled;
+      bridge->manual_sensor_enabled_ = manual_sensor_enabled;
     }
     sp<V3_2::ICameraDeviceCallback> wrapped_cb;
     if (callback != nullptr) {
