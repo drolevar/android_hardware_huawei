@@ -17,7 +17,8 @@ HARDWARE = Path(__file__).resolve().parents[1]
 
 
 def make_fixture(top, work, *, descriptor=None, ramdisk_descriptor=None,
-                 build_recovery_vendor=None, signed=False, partition_size=1048576, kernel=None):
+                 build_recovery_vendor=None, signed=False, partition_size=1048576,
+                 kernel=None, variant="userdebug"):
     work.mkdir(parents=True, exist_ok=True)
     payload = work / "Image.gz"
     payload.write_bytes(kernel if kernel is not None else gzip.compress(b"synthetic kernel", mtime=0))
@@ -54,7 +55,7 @@ BOARD_BOOTIMAGE_PARTITION_SIZE := {partition_size}
 BOARD_BOOT_RAMDISKIMAGE_PARTITION_SIZE := {partition_size}
 BOARD_RECOVERYIMAGE_PARTITION_SIZE := {partition_size}
 BOARD_RECOVERY_VENDORIMAGE_PARTITION_SIZE := {partition_size}
-TARGET_BUILD_VARIANT := userdebug
+TARGET_BUILD_VARIANT := {variant}
 INTERNAL_MKBOOTIMG_VERSION_ARGS := --os_version 17.0.0 --os_patch_level 2026-11-01
 INTERNAL_AVB_BOOT_SIGNING_ARGS := {signing}
 INTERNAL_AVB_RECOVERY_SIGNING_ARGS := {signing}
@@ -86,11 +87,11 @@ class BootImageRecipeTest(unittest.TestCase):
         self.work = Path(self.temp.name)
 
     def build(self, descriptor=None, *, ramdisk_descriptor=None, build_recovery_vendor=None,
-              target="boot.img", signed=False, kernel=None):
+              target="boot.img", signed=False, kernel=None, variant="userdebug"):
         makefile = make_fixture(self.top, self.work, descriptor=descriptor,
                                 ramdisk_descriptor=ramdisk_descriptor,
                                 build_recovery_vendor=build_recovery_vendor,
-                                signed=signed, kernel=kernel)
+                                signed=signed, kernel=kernel, variant=variant)
         image = self.work / target
         proc = subprocess.run(["make", "-rR", "-s", "-f", str(makefile), str(image)],
                               text=True, capture_output=True, timeout=30)
@@ -198,6 +199,20 @@ class BootImageRecipeTest(unittest.TestCase):
         _, proc = self.build("kernel", kernel=b"x" * 1048576)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("too large", proc.stdout + proc.stderr)
+
+    def test_bootimage_cmdline_tracks_target_build_variant(self):
+        for variant in ("user", "userdebug"):
+            with self.subTest(variant=variant):
+                work = self.work / variant
+                makefile = make_fixture(self.top, work, descriptor="kernel", variant=variant)
+                image = work / "boot.img"
+                proc = subprocess.run(["make", "-rR", "-s", "-f", str(makefile), str(image)],
+                                      text=True, capture_output=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                report = subprocess.check_output([
+                    "python3", str(self.top / "system/tools/mkbootimg/unpack_bootimg.py"),
+                    "--boot_img", str(image), "--out", str(work / "unpacked")], text=True, timeout=20)
+                self.assertIn(f"buildvariant={variant}", report)
 
     def test_bpf_kver_override_property_contexts_and_sepolicy_mk(self):
         sepolicy_mk = (HARDWARE / "sepolicy/hisi/SEPolicy.mk").read_text()
