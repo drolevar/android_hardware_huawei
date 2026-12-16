@@ -7,3 +7,13 @@ init_daemon_domain(vendor_hal_drm_widevine)
 allow vendor_hal_drm_widevine vendor_data_file:dir search;
 allow vendor_hal_drm_widevine vendor_mediadrm_data_file:dir create_dir_perms;
 allow vendor_hal_drm_widevine vendor_mediadrm_data_file:file create_file_perms;
+
+allow vendor_hal_drm_widevine vendor_hal_drm_widevine_exec:lnk_file r_file_perms;
+allow vendor_hal_drm_widevine ion_device:chr_file rw_file_perms;
+allow vendor_hal_drm_widevine {
+    hal_codec2_server
+    hal_omx_server
+    hal_graphics_allocator_server
+}:fd use;
+get_prop(vendor_hal_drm_widevine, vendor_default_prop)
+dontaudit vendor_hal_drm_widevine default_prop:file r_file_perms;

@@ -873,6 +873,26 @@ class Phase6BSepolicyTests(unittest.TestCase):
         ):
             self.assertIsNone(re.search(forbidden, clients_te, re.M))
 
+    def test_widevine_l1_symlink_ion_and_codec_fd_rules(self):
+        fc_text = (VENDOR / "file_contexts").read_text()
+        self.assertRegex(
+            fc_text,
+            r"(?m)^/vendor/\(preavs/\)\?bin/hw/android\\\.hardware\\\.drm@1\\\.\[0-9\]-service\\\.widevine\s+u:object_r:vendor_hal_drm_widevine_exec:s0$",
+        )
+
+        widevine_te = re.sub(r"#.*", "", (VENDOR / "vendor_hal_drm_widevine.te").read_text())
+        for needle in (
+            "allow vendor_hal_drm_widevine vendor_hal_drm_widevine_exec:lnk_file r_file_perms;",
+            "allow vendor_hal_drm_widevine ion_device:chr_file rw_file_perms;",
+            "get_prop(vendor_hal_drm_widevine, vendor_default_prop)",
+            "dontaudit vendor_hal_drm_widevine default_prop:file r_file_perms;",
+        ):
+            self.assertIn(needle, widevine_te)
+        self.assertRegex(
+            widevine_te,
+            r"allow\s+vendor_hal_drm_widevine\s*\{[^}]*\bhal_codec2_server\b[^}]*\bhal_omx_server\b[^}]*\bhal_graphics_allocator_server\b[^}]*\}\s*:\s*fd\s+use;",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
