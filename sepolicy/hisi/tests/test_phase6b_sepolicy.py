@@ -258,7 +258,7 @@ class Phase6BSepolicyTests(unittest.TestCase):
             "hal_client_domain(hal_graphics_composer_default, hal_graphics_allocator)",
             "r_dir_file({ hal_graphics_composer_default vendor_hal_hisi_display_default }, sysfs_devfreq_dir)",
             "allow hal_graphics_composer_default self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;",
-            "allow mediacodec { vendor_vdec_device vendor_venc_device vendor_jpu_device }:chr_file rw_file_perms;",
+            "allow mediacodec { ion_device vendor_vdec_device vendor_venc_device vendor_jpu_device }:chr_file rw_file_perms;",
             "r_dir_file(hal_bluetooth_default, vendor_bluedroid_data_file)",
             "r_dir_file(hal_wifi_default, vendor_wlan_data_file)",
             "allow hal_fingerprint_default vendor_fingerprint_device:chr_file rw_file_perms;",
@@ -891,6 +891,27 @@ class Phase6BSepolicyTests(unittest.TestCase):
         self.assertRegex(
             widevine_te,
             r"allow\s+vendor_hal_drm_widevine\s*\{[^}]*\bhal_codec2_server\b[^}]*\bhal_omx_server\b[^}]*\bhal_graphics_allocator_server\b[^}]*\}\s*:\s*fd\s+use;",
+        )
+        self.assertRegex(
+            widevine_te,
+            r"allow\s*\{[^}]*\bhal_codec2_server\b[^}]*\bhal_omx_server\b[^}]*\}\s+vendor_hal_drm_widevine\s*:\s*fd\s+use;",
+        )
+
+        tee_te = re.sub(r"#.*", "", (VENDOR / "tee.te").read_text())
+        for cls_perm in (
+            r"tee\s*:\s*unix_stream_socket\s+connectto",
+            r"tee\s*:\s*fd\s+use",
+            r"teecd_device\s*:\s*chr_file\s*\{[^}]*\brw_file_perms\b[^}]*\bmap\b[^}]*\}",
+        ):
+            self.assertRegex(
+                tee_te,
+                r"allow\s*\{[^}]*\bhal_graphics_allocator_default\b[^}]*\}\s*" + cls_perm + ";",
+            )
+
+        clients_te = re.sub(r"#.*", "", (VENDOR / "hal_hisi_clients.te").read_text())
+        self.assertRegex(
+            clients_te,
+            r"allow\s+mediacodec\s*\{[^}]*\bion_device\b[^}]*\bvendor_vdec_device\b[^}]*\}\s*:\s*chr_file\s+rw_file_perms;",
         )
 
 

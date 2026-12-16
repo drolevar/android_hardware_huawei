@@ -65,6 +65,7 @@ allow {
     vendor_hal_hisi_hwfactoryinterface_default
     vendor_hal_hisi_misc_default
     mediacodec
+    hal_graphics_allocator_default
     rild
 } tee:unix_stream_socket connectto;
 
@@ -82,6 +83,7 @@ allow {
     vendor_hal_hisi_hwfactoryinterface_default
     vendor_hal_hisi_misc_default
     mediacodec
+    hal_graphics_allocator_default
     rild
 } tee:fd use;
 
@@ -99,5 +101,6 @@ allow {
     vendor_hal_hisi_hwfactoryinterface_default
     vendor_hal_hisi_misc_default
     mediacodec
+    hal_graphics_allocator_default
     rild
 } teecd_device:chr_file { rw_file_perms map };

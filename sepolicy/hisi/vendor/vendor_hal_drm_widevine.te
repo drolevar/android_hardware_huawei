@@ -15,5 +15,6 @@ allow vendor_hal_drm_widevine {
     hal_omx_server
     hal_graphics_allocator_server
 }:fd use;
+allow { hal_codec2_server hal_omx_server } vendor_hal_drm_widevine:fd use;
 get_prop(vendor_hal_drm_widevine, vendor_default_prop)
 dontaudit vendor_hal_drm_widevine default_prop:file r_file_perms;
