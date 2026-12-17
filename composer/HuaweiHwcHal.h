@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -85,49 +84,34 @@ class HuaweiHwcHal : public android::hardware::graphics::composer::V2_2::passthr
         mHdrPolicy.reset();
     }
 
-   protected:
-    int32_t getChangedCompositionTypes(
-            Display display, uint32_t* outTypesCount, Layer* outChangedLayers,
-            V21IComposerClient::Composition* outCompositionTypes) override {
-        uint32_t baseCount = 0;
-        int32_t err = getChangedCompositionTypesInternal(display, &baseCount, nullptr, nullptr);
-        if (err != HWC2_ERROR_NONE) {
+    Error validateDisplay(Display display, std::vector<Layer>* outChangedLayers,
+                          std::vector<V21IComposerClient::Composition>* outCompositionTypes,
+                          uint32_t* outDisplayRequestMask, std::vector<Layer>* outRequestedLayers,
+                          std::vector<uint32_t>* outRequestMasks) override {
+        const Error err = Base::validateDisplay(display, outChangedLayers, outCompositionTypes,
+                                                outDisplayRequestMask, outRequestedLayers,
+                                                outRequestMasks);
+        if (err != Error::NONE) {
             return err;
         }
 
-        std::vector<Layer> mergedLayers(baseCount);
-        std::vector<int32_t> mergedTypes(baseCount, 0);
-        if (baseCount > 0) {
-            std::vector<V21IComposerClient::Composition> baseCompositions(baseCount);
-            err = getChangedCompositionTypesInternal(display, &baseCount, mergedLayers.data(),
-                                                     baseCompositions.data());
-            if (err != HWC2_ERROR_NONE) {
-                return err;
-            }
-            mergedLayers.resize(baseCount);
-            mergedTypes.resize(baseCount);
-            for (uint32_t i = 0; i < baseCount; ++i) {
-                mergedTypes[i] = static_cast<int32_t>(baseCompositions[i]);
-            }
+        std::vector<int32_t> mergedTypes;
+        mergedTypes.reserve(outCompositionTypes->size());
+        for (const auto type : *outCompositionTypes) {
+            mergedTypes.push_back(static_cast<int32_t>(type));
         }
 
-        mHdrPolicy.mergeChangedCompositionTypes(display, mergedLayers, mergedTypes);
+        mHdrPolicy.mergeChangedCompositionTypes(display, *outChangedLayers, mergedTypes);
 
-        if (outChangedLayers == nullptr || outCompositionTypes == nullptr) {
-            *outTypesCount = static_cast<uint32_t>(mergedLayers.size());
-            return HWC2_ERROR_NONE;
+        outCompositionTypes->resize(mergedTypes.size());
+        for (size_t i = 0; i < mergedTypes.size(); ++i) {
+            (*outCompositionTypes)[i] =
+                    static_cast<V21IComposerClient::Composition>(mergedTypes[i]);
         }
-
-        const uint32_t copyCount =
-                std::min(*outTypesCount, static_cast<uint32_t>(mergedLayers.size()));
-        for (uint32_t i = 0; i < copyCount; ++i) {
-            outChangedLayers[i] = mergedLayers[i];
-            outCompositionTypes[i] = static_cast<V21IComposerClient::Composition>(mergedTypes[i]);
-        }
-        *outTypesCount = copyCount;
-        return HWC2_ERROR_NONE;
+        return Error::NONE;
     }
 
+   protected:
     void onLayerDestroyed(Display display, Layer layer) override {
         mHdrPolicy.onLayerDestroyed(display, layer);
     }

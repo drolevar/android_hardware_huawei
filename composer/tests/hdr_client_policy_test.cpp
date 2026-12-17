@@ -128,6 +128,48 @@ void testSidebandAndCleanup() {
     assert(!policy.hasPendingForcedClientChanges(kDisplay0));
 }
 
+void testVendorFiveSdrClientLayersPreservedAndMixedHdr() {
+    HdrClientPolicy policy;
+    const std::vector<uint64_t> sdrLayers{5, 6, 19, 20, 23};
+
+    for (const uint64_t layer : sdrLayers) {
+        const auto ds = policy.onSetLayerDataspace(kDisplay0, layer, kDataspaceV0Srgb);
+        assert(ds.forwardedDataspace == kDataspaceV0Srgb);
+        assert(!ds.updateCompositionType);
+        const auto comp = policy.onSetLayerCompositionType(kDisplay0, layer, kCompositionDevice);
+        assert(comp.forwardedType == kCompositionDevice);
+    }
+    assert(!policy.hasPendingForcedClientChanges(kDisplay0));
+
+    // Unlocked Launcher + Wallpaper + StatusBar + Taskbar + ColorFade scenario:
+    // hwcomposer.kirin970.so returns all 5 SDR layers changed to CLIENT.
+    std::vector<uint64_t> changedLayers = sdrLayers;
+    std::vector<int32_t> changedTypes(sdrLayers.size(), kCompositionClient);
+    policy.mergeChangedCompositionTypes(kDisplay0, changedLayers, changedTypes);
+    assert(changedLayers == sdrLayers);
+    assert(changedTypes == std::vector<int32_t>(5, kCompositionClient));
+
+    // Mixed case: 5 vendor CLIENT SDR layers plus 1 HDR layer forced to CLIENT.
+    const auto hdrComp =
+            policy.onSetLayerCompositionType(kDisplay0, kLayerVideo, kCompositionDevice);
+    assert(hdrComp.forwardedType == kCompositionDevice);
+    const auto hdrDs =
+            policy.onSetLayerDataspace(kDisplay0, kLayerVideo, kDataspaceBt2020ItuPq);
+    assert(hdrDs.updateCompositionType);
+    assert(hdrDs.forwardedCompositionType == kCompositionClient);
+
+    changedLayers = sdrLayers;
+    changedTypes.assign(5, kCompositionClient);
+    policy.mergeChangedCompositionTypes(kDisplay0, changedLayers, changedTypes);
+    assert(changedLayers.size() == 6);
+    for (size_t i = 0; i < 5; ++i) {
+        assert(changedLayers[i] == sdrLayers[i]);
+        assert(changedTypes[i] == kCompositionClient);
+    }
+    assert(changedLayers[5] == kLayerVideo);
+    assert(changedTypes[5] == kCompositionClient);
+}
+
 }  // namespace
 
 int main() {
@@ -136,5 +178,6 @@ int main() {
     testCompositionTypeThenDataspaceAndOverlap();
     testHdrToSdrRestoration();
     testSidebandAndCleanup();
+    testVendorFiveSdrClientLayersPreservedAndMixedHdr();
     return 0;
 }
