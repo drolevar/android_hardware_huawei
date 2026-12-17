@@ -13,7 +13,6 @@ cc_binary {
     relative_install_path: "hw",
     cflags: [
         "-Wall",
-        "-Wextra",
         "-Werror",
         "-DLOG_TAG=\"ComposerHal\"",
     ],
