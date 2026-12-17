@@ -3,3 +3,9 @@
 
 # Teecd
 /system/bin/tee_auth_daemon                     u:object_r:system_teecd_exec:s0
+
+# Unencrypted recovery/uncrypt cache backed by /metadata/cache
+/metadata/cache(/.*)?                           u:object_r:cache_file:s0
+/metadata/cache/recovery(/.*)?                  u:object_r:cache_recovery_file:s0
+/metadata/cache/backup_stage(/.*)?              u:object_r:cache_backup_file:s0
+/metadata/cache/backup(/.*)?                    u:object_r:cache_private_backup_file:s0
