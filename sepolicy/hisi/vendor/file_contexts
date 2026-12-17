@@ -25,6 +25,7 @@
 /vendor/xbin/gnss_watchlssd_thirdparty          u:object_r:vendor_hisi_connectivity_exec:s0
 
 # Display
+/(vendor|system/vendor)/bin/hw/android\.hardware\.graphics\.composer@2\.2-service\.huawei u:object_r:hal_graphics_composer_default_exec:s0
 /vendor/bin/hw/vendor\.huawei\.hardware\.graphics\.displayeffect@1\.0-service u:object_r:vendor_hal_hisi_display_default_exec:s0
 /vendor/bin/hw/vendor\.huawei\.hardware\.hwdisplay\.displayengine@1\.[0-9]-service u:object_r:vendor_hal_hisi_display_default_exec:s0
 /vendor/bin/hw/vendor\.huawei\.hardware\.hwdisplay@1\.0-service u:object_r:vendor_hal_hisi_display_default_exec:s0

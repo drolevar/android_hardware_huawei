@@ -9,8 +9,6 @@ package {
 
 cc_binary {
     name: "android.hardware.graphics.composer@2.2-service.huawei",
-    stem: "android.hardware.graphics.composer@2.2-service",
-    overrides: ["android.hardware.graphics.composer@2.2-service"],
     vendor: true,
     relative_install_path: "hw",
     cflags: [

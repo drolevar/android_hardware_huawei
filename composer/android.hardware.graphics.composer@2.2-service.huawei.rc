@@ -1,4 +1,4 @@
-service vendor.hwcomposer-2-2 /vendor/bin/hw/android.hardware.graphics.composer@2.2-service
+service vendor.hwcomposer-2-2 /vendor/bin/hw/android.hardware.graphics.composer@2.2-service.huawei
     class hal animation
     user system
     group graphics drmrpc
