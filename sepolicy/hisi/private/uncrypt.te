@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+# Follow /cache -> /data/cache symlink when reading /cache/recovery/uncrypt_file
+# and writing /cache/recovery/block.map on devices without a dedicated /cache partition.
+allow uncrypt cache_file:lnk_file r_file_perms;

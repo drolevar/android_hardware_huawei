@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+
+# Follow /cache -> /data/cache symlink when RecoverySystem writes
+# /cache/recovery/uncrypt_file on devices without a dedicated /cache partition.
+allow updater_app cache_file:lnk_file r_file_perms;
